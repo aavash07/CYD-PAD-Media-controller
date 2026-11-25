@@ -1,0 +1,17 @@
+# Core - required
+websockets>=12.0
+pycaw>=20240210
+comtypes>=1.2.0
+
+# Optional - better sound mixing (overlapping SFX instead of one at a time)
+pygame>=2.5.0
+
+# Optional - OBS scene switching
+obsws-python>=1.7.0
+
+# Optional - auto-discovery when cyd-pad.local does not resolve
+zeroconf>=0.130.0
+
+# Optional - tray icon
+pystray>=0.19.5
+pillow>=10.0.0

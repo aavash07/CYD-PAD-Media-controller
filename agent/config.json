@@ -1,0 +1,49 @@
+{
+  "host": "cyd-pad.local",
+  "port": 81,
+
+  "obs": {
+    "host": "127.0.0.1",
+    "port": 4455,
+    "password": "CHANGE_ME"
+  },
+
+  "sfx": {
+    "1": "C:/sfx/applause.wav",
+    "2": "C:/sfx/bruh.wav",
+    "3": "C:/sfx/airhorn.wav",
+    "4": "C:/sfx/rimshot.wav",
+    "5": "C:/sfx/ding.wav",
+    "6": "C:/sfx/sad-trombone.wav",
+    "7": "C:/sfx/vine-boom.wav",
+    "8": "C:/sfx/yeet.wav",
+    "9": "C:/sfx/windows-error.wav"
+  },
+
+  "scenes": {
+    "1": {
+      "name": "OBS: Game",
+      "actions": [{ "type": "obs_scene", "scene": "Game" }]
+    },
+    "2": {
+      "name": "OBS: BRB",
+      "actions": [{ "type": "obs_scene", "scene": "BRB" }]
+    },
+    "3": {
+      "name": "Focus",
+      "actions": [
+        { "type": "mute_mic", "value": true },
+        { "type": "run", "cmd": "notepad.exe" }
+      ]
+    },
+    "4": {
+      "name": "Discord mute",
+      "actions": [{ "type": "combo", "keys": ["ctrl", "shift", "m"] }]
+    }
+  },
+
+  "apps": {
+    "1": "explorer.exe",
+    "2": "notepad.exe"
+  }
+}
