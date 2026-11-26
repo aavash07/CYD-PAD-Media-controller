@@ -210,7 +210,7 @@ void net_begin() {
   ws.begin();
   ws.onEvent(onWsEvent);
 
-  ui_set_link(!apMode && WiFi.status() == WL_CONNECTED, WiFi.RSSI());
+  ui_set_link(net_link_up(), WiFi.RSSI());
 }
 
 void net_loop() {
@@ -227,7 +227,7 @@ void net_loop() {
 
   if (millis() - lastLinkUi > 2000) {
     lastLinkUi = millis();
-    ui_set_link(!apMode && WiFi.status() == WL_CONNECTED, WiFi.RSSI());
+    ui_set_link(net_link_up(), WiFi.RSSI());
   }
 }
 

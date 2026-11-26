@@ -109,11 +109,12 @@ name and a list of actions:
 | `mute_mic` | `value` | sets mic mute |
 | `key` | `key` | one media key: `playpause`, `next`, `prev`, `volup`, `voldown`, `volmute` |
 
-**Apps** — the four buttons on the pad's APPS tab. Don't hand-edit them: open
+**Apps** — configure the four app buttons on the pad's APPS tab through
 **http://127.0.0.1:8777** (or right-click the tray icon → *App buttons…*). Fill in a name and an
-`.exe` path or command per slot, hit **Save apps**, and the pad relabels within a second. Empty
-slots stay disabled. The agent writes `config.json` for you and pushes the names to the device, so
-no reflash and no restart.
+`.exe` path or command per slot, then hit **Save apps**. Empty slots stay disabled. The APPS tab
+also has **Task Mgr** and **Kill Task** controls: Task Mgr opens Windows Task Manager, and Kill
+Task stops the most recently launched app from the pad (including its child processes). The agent
+writes `config.json` and pushes app names to the device, so no reflash or restart is needed.
 
 ## Command reference
 

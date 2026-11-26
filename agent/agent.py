@@ -20,10 +20,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
 import ctypes
 import json
 import logging
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -159,7 +161,15 @@ class Audio:
         from comtypes import CLSCTX_ALL, POINTER, cast
         from pycaw.pycaw import IAudioEndpointVolume
         dev = self._device(mic)
-        itf = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
+        # Recent pycaw returns an AudioDevice wrapper exposing EndpointVolume;
+        # older releases return the raw device and require Activate + cast.
+        endpoint = getattr(dev, "EndpointVolume", None)
+        if endpoint is not None:
+            return endpoint
+        activate = getattr(dev, "Activate", None)
+        if activate is None:
+            raise RuntimeError("audio endpoint has no EndpointVolume or Activate interface")
+        itf = activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
         return cast(itf, POINTER(IAudioEndpointVolume))
 
     def endpoint(self, mic: bool):
@@ -179,23 +189,41 @@ class Audio:
             LOG.debug("mute read failed: %s", e)
             return False
 
-    def set_muted(self, mic: bool, value: bool) -> None:
+    def set_muted(self, mic: bool, value: bool) -> bool:
+        label = "microphone" if mic else "speakers"
         try:
             ep = self.endpoint(mic)
-            if ep:
-                ep.SetMute(1 if value else 0, None)
+            if not ep:
+                LOG.warning("cannot mute %s: no audio endpoint", label)
+                return False
+            ep.SetMute(1 if value else 0, None)
+            actual = bool(ep.GetMute())
+            if actual != bool(value):
+                LOG.warning("%s mute did not take effect (requested %s)", label, value)
+                return False
+            LOG.info("%s %s", label, "muted" if actual else "unmuted")
+            return True
         except Exception as e:
-            LOG.warning("mute write failed: %s", e)
+            LOG.warning("%s mute write failed: %s", label, e)
+            return False
 
-    def set_volume(self, delta: float) -> None:
+    def set_volume(self, delta: float) -> bool:
         try:
             ep = self.endpoint(False)
             if not ep:
-                return
+                LOG.warning("cannot change volume: no speaker endpoint")
+                return False
             value = max(0.0, min(1.0, float(ep.GetMasterVolumeLevelScalar()) + delta))
             ep.SetMasterVolumeLevelScalar(value, None)
+            actual = float(ep.GetMasterVolumeLevelScalar())
+            if abs(actual - value) > 0.01:
+                LOG.warning("speaker volume write did not take effect (requested %.2f, got %.2f)", value, actual)
+                return False
+            LOG.info("speaker volume set to %.0f%%", actual * 100)
+            return True
         except Exception as e:
             LOG.warning("volume write failed: %s", e)
+            return False
 
 
 class Sfx:
@@ -290,6 +318,11 @@ class NowPlaying:
             if not session:
                 return info
 
+            from winrt.windows.media import MediaPlaybackStatus
+            playback_status = session.get_playback_info().playback_status
+            if playback_status in (MediaPlaybackStatus.STOPPED, MediaPlaybackStatus.CLOSED):
+                return info
+
             props = await session.try_get_media_properties_async()
             timeline = session.get_timeline_properties()
 
@@ -346,15 +379,22 @@ class NowPlaying:
             buffer = Buffer(size)
             await stream.read_async(buffer, size, InputStreamOptions.NONE)
 
-            image = Image.open(io.BytesIO(bytes(buffer))).convert("RGB")
-            target_w, target_h = ART_W, ART_H
-            scale = max(target_w / image.width, target_h / image.height)
-            resized_w = max(target_w, int(image.width * scale))
-            resized_h = max(target_h, int(image.height * scale))
-            image = image.resize((resized_w, resized_h), Image.Resampling.LANCZOS)
-            left = (resized_w - target_w) // 2
-            top = (resized_h - target_h) // 2
-            image = image.crop((left, top, left + target_w, top + target_h))
+            from PIL import ImageEnhance, ImageFilter, ImageOps
+            source = Image.open(io.BytesIO(bytes(buffer))).convert("RGB")
+            source = ImageEnhance.Color(source).enhance(1.12)
+            source = ImageEnhance.Contrast(source).enhance(1.04)
+            target_size = (ART_W, ART_H)
+
+            # Fill the display with a softened, darkened cover backdrop, then
+            # fit the complete cover on top. This keeps square covers visible
+            # without adding black bars or cropping their edges.
+            background = ImageOps.fit(source, target_size, method=Image.Resampling.LANCZOS)
+            background = background.filter(ImageFilter.GaussianBlur(radius=7))
+            background = ImageEnhance.Brightness(background).enhance(0.48)
+            image = ImageOps.contain(source, target_size, method=Image.Resampling.LANCZOS)
+            background.paste(image, ((ART_W - image.width) // 2,
+                                     (ART_H - image.height) // 2))
+            image = background
 
             raw = image.tobytes()          # RGB, 3 bytes per pixel
             pixels = bytearray(ART_W * ART_H * 2)
@@ -378,15 +418,23 @@ class NowPlaying:
 
         best = None
         best_updated = None
+        best_active = None
+        best_active_updated = None
+        from winrt.windows.media import MediaPlaybackStatus
         for session in sessions:
             try:
                 updated = session.get_timeline_properties().last_updated_time
                 if best is None or updated > best_updated:
                     best = session
                     best_updated = updated
+                status = session.get_playback_info().playback_status
+                if status in (MediaPlaybackStatus.PLAYING, MediaPlaybackStatus.PAUSED):
+                    if best_active is None or updated > best_active_updated:
+                        best_active = session
+                        best_active_updated = updated
             except Exception:
                 continue
-        return best
+        return best_active or best
 
     def fetch_art_sync(self) -> bytes:
         async def fetch() -> bytes:
@@ -420,6 +468,9 @@ class Agent:
         self.sent_art_identity = ""
         self.art_task = None
         self.art_retry_after = 0.0
+        self.app_processes: list[tuple[subprocess.Popen, str]] = []
+        self.smtc_worker_lock = threading.Lock()
+        self.smtc_poll_warned = False
 
     def app_names(self) -> list:
         """Names for the four APPS slots, in order."""
@@ -455,48 +506,155 @@ class Agent:
         LOG.info("cmd %s", cid)
 
         if cid == "mic.toggle":
-            self.audio.set_muted(True, not self.audio.muted(True))
+            ok = self.audio.set_muted(True, not self.audio.muted(True))
+            if not ok:
+                await self.send({"t": "toast", "text": "Microphone mute failed"})
         elif cid == "mic.ptt_on":
-            self.audio.set_muted(True, False)
+            if not self.audio.set_muted(True, False):
+                await self.send({"t": "toast", "text": "Could not unmute mic"})
         elif cid == "mic.ptt_off":
-            self.audio.set_muted(True, True)
+            if not self.audio.set_muted(True, True):
+                await self.send({"t": "toast", "text": "Could not mute mic"})
         elif cid == "out.toggle":
-            self.audio.set_muted(False, not self.audio.muted(False))
+            if not self.audio.set_muted(False, not self.audio.muted(False)):
+                await self.send({"t": "toast", "text": "Speaker mute failed"})
         elif cid == "vol.mute":
             if self.cfg.get("volume_mode") == "endpoint":
-                self.audio.set_muted(False, not self.audio.muted(False))
+                if not self.audio.set_muted(False, not self.audio.muted(False)):
+                    await self.send({"t": "toast", "text": "Speaker mute failed"})
             else:
                 tap_vk(VK_MEDIA["volmute"])
+                LOG.info("sent Windows volume key for volmute")
         elif cid.startswith("media."):
             action = cid.split(".", 1)[1]
-            if not await self.now_playing.control(action):
-                if action in VK_MEDIA:
-                    tap_vk(VK_MEDIA[action])
+            if action in VK_MEDIA:
+                # Use the OS media keys directly. WinRT SMTC calls can block
+                # before yielding to asyncio, which would stall this WebSocket
+                # command loop even when wrapped in asyncio.wait_for().
+                tap_vk(VK_MEDIA[action])
+                LOG.info("sent Windows media key for %s", action)
+            elif action in ("seek_back", "seek_forward"):
+                try:
+                    handled = await self._run_smtc(
+                        self.now_playing.control, action, timeout=3.0
+                    )
+                    if not handled:
+                        await self.send({"t": "toast", "text": "Seek unavailable"})
+                except asyncio.TimeoutError:
+                    LOG.warning("SMTC %s timed out; agent remains responsive", action)
+                    await self.send({"t": "toast", "text": "Seek timed out"})
+                except Exception as e:
+                    LOG.warning("SMTC %s failed: %s", action, e)
+                    await self.send({"t": "toast", "text": "Seek unavailable"})
+            else:
+                LOG.warning("unsupported media command %s", action)
         elif cid.startswith("vol."):
             key = cid.split(".", 1)[1]
             if self.cfg.get("volume_mode") == "endpoint":
                 if key == "up":
-                    self.audio.set_volume(0.05)
+                    if not self.audio.set_volume(0.05):
+                        await self.send({"t": "toast", "text": "Volume change failed"})
                 elif key == "down":
-                    self.audio.set_volume(-0.05)
+                    if not self.audio.set_volume(-0.05):
+                        await self.send({"t": "toast", "text": "Volume change failed"})
             else:
                 key = {"up": "volup", "down": "voldown"}.get(key, key)
                 if key in VK_MEDIA:
                     tap_vk(VK_MEDIA[key])
+                    LOG.info("sent Windows volume key for %s", key)
         elif cid.startswith("sfx."):
-            self.sfx.play(self.cfg.get("sfx", {}).get(cid.split(".", 1)[1], ""))
+            path = self.cfg.get("sfx", {}).get(cid.split(".", 1)[1], "")
+            if not path or not os.path.isfile(path):
+                LOG.warning("SFX %s is not configured or file is missing: %s", cid, path)
+                await self.send({"t": "toast", "text": "Sound file unavailable"})
+            else:
+                self.sfx.play(path)
         elif cid.startswith("scene."):
             self.run_scene(cid.split(".", 1)[1])
+        elif cid == "app.task_manager":
+            try:
+                subprocess.Popen(["taskmgr.exe"])
+                LOG.info("opened Task Manager")
+                await self.send({"t": "toast", "text": "Task Manager opened"})
+            except OSError as e:
+                LOG.warning("could not open Task Manager: %s", e)
+                await self.send({"t": "toast", "text": "Task Manager unavailable"})
+        elif cid == "app.kill_task":
+            self.app_processes = [(proc, name) for proc, name in self.app_processes
+                                  if proc.poll() is None]
+            if not self.app_processes:
+                await self.send({"t": "toast", "text": "No app task to stop"})
+            else:
+                proc, name = self.app_processes[-1]
+                try:
+                    result = subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True, text=True, timeout=5, check=False,
+                    )
+                    if result.returncode == 0:
+                        self.app_processes.remove((proc, name))
+                        LOG.info("stopped app task %s (pid %d)", name, proc.pid)
+                        await self.send({"t": "toast", "text": f"Stopped {name}"})
+                    else:
+                        LOG.warning("could not stop app task %s: %s", name,
+                                    (result.stderr or result.stdout).strip())
+                        await self.send({"t": "toast", "text": "Could not stop task"})
+                except (OSError, subprocess.TimeoutExpired) as e:
+                    LOG.warning("could not stop app task %s: %s", name, e)
+                    await self.send({"t": "toast", "text": "Could not stop task"})
         elif cid.startswith("app."):
             key = cid.split(".", 1)[1]
             entry = self.cfg.get("apps", {}).get(key)
             cmd = entry.get("cmd") if isinstance(entry, dict) else entry
             if cmd:
-                subprocess.Popen(cmd, shell=True)
+                name = (entry.get("name") if isinstance(entry, dict) else "") or Path(str(cmd)).stem
+                self.app_processes = [(proc, label) for proc, label in self.app_processes
+                                      if proc.poll() is None]
+                try:
+                    proc = self._launch_app(cmd)
+                    if proc is not None:
+                        self.app_processes.append((proc, str(name)))
+                    LOG.info("launched app %s", name)
+                    await self.send({"t": "toast", "text": f"Opened {name}"})
+                except (OSError, ValueError, subprocess.SubprocessError) as e:
+                    LOG.warning("could not launch app %s (%s): %s", name, cmd, e)
+                    await self.send({"t": "toast", "text": f"Could not open {name}"})
             else:
                 LOG.warning("app %s is not configured", key)
+                await self.send({"t": "toast", "text": f"App {key} not configured"})
         else:
             LOG.warning("unknown command %s", cid)
+
+    @staticmethod
+    def _launch_app(command: str):
+        """Launch configured paths without breaking executable paths with spaces."""
+        command = str(command).strip()
+        if not command:
+            raise ValueError("empty app command")
+
+        # The app picker stores a bare path. Try it as one path before splitting
+        # so e.g. `C:/Program Files (x86)/Steam/steam.exe` stays intact.
+        if Path(command).is_file():
+            if Path(command).suffix.lower() == ".lnk":
+                os.startfile(command)
+                return None
+            return subprocess.Popen([command], shell=False)
+
+        # Parse quoted executable paths and their arguments. Keep shell execution
+        # only for shell built-ins, scripts, and command expressions.
+        try:
+            parts = [part.strip('"') for part in shlex.split(command, posix=False)]
+        except ValueError as e:
+            raise ValueError(f"invalid command quoting: {e}") from e
+        if not parts:
+            raise ValueError("empty app command")
+
+        executable = Path(parts[0])
+        if executable.suffix.lower() == ".exe":
+            return subprocess.Popen(parts, shell=False)
+        if executable.suffix.lower() in (".bat", ".cmd"):
+            return subprocess.Popen(command, shell=True)
+        return subprocess.Popen(command, shell=True)
 
     def run_scene(self, idx: str) -> None:
         scene = self.cfg.get("scenes", {}).get(idx)
@@ -512,7 +670,7 @@ class Agent:
                 #     self.obs.set_scene(action["scene"])
                 #     continue
                 if kind == "run":
-                    subprocess.Popen(action["cmd"], shell=True)
+                    self._launch_app(action["cmd"])
                 elif kind == "combo":
                     send_combo(action["keys"])
                 elif kind == "mute_mic":
@@ -524,11 +682,54 @@ class Agent:
             except Exception as e:
                 LOG.error("action %s failed: %s", kind, e)
 
+    async def _run_smtc(self, operation, *args, timeout: float):
+        """Run a WinRT SMTC coroutine on a daemon thread, never the WS loop."""
+        if not self.smtc_worker_lock.acquire(blocking=False):
+            raise asyncio.TimeoutError("another SMTC operation is still running")
+
+        result = concurrent.futures.Future()
+
+        def worker():
+            try:
+                value = asyncio.run(operation(*args))
+            except BaseException as exc:
+                try:
+                    result.set_exception(exc)
+                except concurrent.futures.InvalidStateError:
+                    pass
+            else:
+                try:
+                    result.set_result(value)
+                except concurrent.futures.InvalidStateError:
+                    pass
+            finally:
+                self.smtc_worker_lock.release()
+
+        try:
+            threading.Thread(target=worker, name="cyd-smtc", daemon=True).start()
+        except Exception:
+            self.smtc_worker_lock.release()
+            raise
+        return await asyncio.wait_for(asyncio.wrap_future(result), timeout=timeout)
+
     async def poll_now_playing(self) -> None:
         LOG.info("now-playing poller started")
         last_text = None
         while True:
-            info = await self.now_playing.get_info()
+            try:
+                info = await self._run_smtc(self.now_playing.get_info, timeout=3.0)
+                self.smtc_poll_warned = False
+            except asyncio.TimeoutError:
+                if not self.smtc_poll_warned:
+                    LOG.warning("SMTC poll timed out or is blocked; keeping last media state")
+                    self.smtc_poll_warned = True
+                await asyncio.sleep(1)
+                continue
+            except Exception:
+                LOG.exception("SMTC poll failed; keeping last media state")
+                await asyncio.sleep(1)
+                continue
+
             LOG.debug("media poll: %s", info["title"] or "(no title)")
 
             text = info["artist"] + " - " + info["title"] if info["artist"] and info["title"] else info["title"]
@@ -549,6 +750,10 @@ class Agent:
                 self.sent_art_identity = ""
                 self.art_retry_after = 0.0
 
+            # Publish the new track state before its artwork chunks so the
+            # device cannot clear a just-arrived image as part of track reset.
+            await self.send(self.state())
+
             loop = asyncio.get_running_loop()
             task_done = self.art_task is None or self.art_task.done()
             if (identity.strip("|") and identity != self.sent_art_identity
@@ -558,7 +763,6 @@ class Agent:
                     self.send_art_for_identity(identity, info["title"], info["_props"])
                 )
 
-            await self.send(self.state())
             await asyncio.sleep(1)
 
     async def send_art_for_identity(self, identity: str, title: str, props) -> None:
@@ -573,6 +777,8 @@ class Agent:
                 return
             total = (len(art) + ART_CHUNK - 1) // ART_CHUNK
             for i in range(total):
+                if identity != self.art_identity or not self.ws:
+                    return
                 part = art[i * ART_CHUNK:(i + 1) * ART_CHUNK]
                 await self.ws.send(bytes((0xA7, i, total))
                                    + len(part).to_bytes(2, "little") + part)
@@ -660,8 +866,15 @@ async def run(agent: Agent, cfg: dict) -> None:
                         LOG.info("device says hi (%s)", msg.get("fw", "?"))
                         await ws.send(json.dumps(agent.state()))
                         continue
-                    await agent.handle(msg)
-                    await ws.send(json.dumps(agent.state()))
+                    try:
+                        await agent.handle(msg)
+                    except Exception:
+                        LOG.exception("command handler failed for %s", msg.get("id", "?"))
+                    try:
+                        await ws.send(json.dumps(agent.state()))
+                    except Exception:
+                        LOG.exception("could not publish state after command %s", msg.get("id", "?"))
+                        raise
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -825,8 +1038,17 @@ def start_webui(agent) -> None:
   <button type="button" class="ghost" onclick="browse({i})">Browse&hellip;</button>
 </section>""")
 
-        if agent.ws:
-            status = "linked to " + html_mod.escape(str(agent.cfg.get("host", "")))
+        ws = agent.ws
+        is_open = False
+        if ws is not None:
+            try:
+                from websockets.protocol import State
+                is_open = ws.state is State.OPEN
+            except (ImportError, AttributeError):
+                # Older websockets releases expose `closed` instead of `state`.
+                is_open = not getattr(ws, "closed", True)
+        if is_open:
+            status = "connected to " + html_mod.escape(str(agent.cfg.get("host", "")))
             dot = "on"
         else:
             status = "not connected to the pad"

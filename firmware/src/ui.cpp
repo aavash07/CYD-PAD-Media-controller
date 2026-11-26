@@ -22,7 +22,7 @@
 #define C_TEAL    0x1C8C8C
 
 #define NTABS 3
-#define TABBAR_H 36
+#define TABBAR_H 30
 #define TOP_PAD  18   /* clears the floating link icon */
 
 /* Album art: 160x120 RGB565 = 38,400 B, drawn at 2x. Sent in chunks because
@@ -55,6 +55,9 @@ static int  curTab   = 0;
 static bool micMuted = false;
 static uint32_t toastUntil = 0;
 static bool art_ready = false;
+static bool media_active = false;
+static bool current_now_set = false;
+static uint32_t current_now_hash = 0;
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -229,9 +232,9 @@ static void build_media(lv_obj_t* p) {
   lv_obj_set_style_bg_color(bar_progress, lv_color_hex(0x2A323C), LV_PART_MAIN);
   lv_obj_set_style_bg_color(bar_progress, lv_color_hex(C_BLUE), LV_PART_INDICATOR);
 
-  mk_icon_btn(p, 10, 146, 92, 56, LV_SYMBOL_MINUS, "", "media.seek_back", C_PANEL);
+  mk_icon_btn(p, 10, 146, 92, 56, LV_SYMBOL_MINUS, "- 5 SEC", "media.seek_back", C_PANEL);
   mk_icon_btn(p, 114, 146, 92, 56, LV_SYMBOL_MUTE, "", "vol.mute", C_PANEL);
-  mk_icon_btn(p, 218, 146, 92, 56, LV_SYMBOL_PLUS, "", "media.seek_forward", C_PANEL);
+  mk_icon_btn(p, 218, 146, 92, 56, LV_SYMBOL_PLUS, "+ 5 SEC", "media.seek_forward", C_PANEL);
 }
 
 static void build_mic(lv_obj_t* p) {
@@ -266,6 +269,10 @@ static void build_apps(lv_obj_t* p) {
     lv_obj_t* b = mk_icon_btn(p, x, y, 140, 62, icons[i], txt, ids[i], C_TEAL);
     lbl_app[i] = lv_obj_get_child(b, 1);
   }
+  mk_icon_btn(p, 10, 160, 145, 42, LV_SYMBOL_LIST, "TASK MGR",
+              "app.task_manager", C_BLUE);
+  mk_icon_btn(p, 165, 160, 145, 42, LV_SYMBOL_CLOSE, "KILL TASK",
+              "app.kill_task", C_RED);
 }
 
 /* ------------------------------------------------------------------- toast */
@@ -288,16 +295,10 @@ void ui_toast(const char* text) {
 /* -------------------------------------------------------------------- api */
 
 void ui_set_link(bool up, int rssi) {
+  (void)rssi;
   if (!lbl_link) return;
-  if (!up) {
-    lv_label_set_text(lbl_link, LV_SYMBOL_WIFI "  --");
-    lv_obj_set_style_text_color(lbl_link, lv_color_hex(C_RED), 0);
-  } else {
-    char b[32];
-    snprintf(b, sizeof(b), LV_SYMBOL_WIFI "  %d", rssi);
-    lv_label_set_text(lbl_link, b);
-    lv_obj_set_style_text_color(lbl_link, lv_color_hex(C_GREEN), 0);
-  }
+  lv_label_set_text(lbl_link, LV_SYMBOL_WIFI);
+  lv_obj_set_style_text_color(lbl_link, lv_color_hex(up ? C_GREEN : C_RED), 0);
   lv_obj_align(lbl_link, LV_ALIGN_TOP_RIGHT, -6, 1);
 }
 
@@ -320,15 +321,32 @@ void ui_set_app(int idx, const char* name) {
   }
 }
 
-void ui_set_now(const char* text) {
-  bool playing = text && *text;
-  if (lbl_now) lv_label_set_text(lbl_now, playing ? text : "No media playing");
-  /* No track means no art: the backdrop would otherwise outlive the music. */
-  if (!full_art) return;
-  if (!playing) {
+void ui_clear_art() {
+  art_ready = false;
+  art_mask = 0;
+  if (art_buffer) memset(art_buffer, 0, (size_t)ART_W * ART_H * 2);
+  if (full_art) {
     lv_obj_add_flag(full_art, LV_OBJ_FLAG_HIDDEN);
-  } else if (art_ready) {
-    lv_obj_remove_flag(full_art, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(full_art);
+  }
+}
+
+void ui_set_now(const char* text) {
+  const char* next = (text && *text) ? text : "";
+  uint32_t hash = 2166136261u;
+  for (const uint8_t* c = (const uint8_t*)next; *c; c++) {
+    hash = (hash ^ *c) * 16777619u;
+  }
+  if (!current_now_set || hash != current_now_hash) {
+    current_now_set = true;
+    current_now_hash = hash;
+    ui_clear_art();
+  }
+  media_active = *next != '\0';
+  if (lbl_now) lv_label_set_text(lbl_now, media_active ? next : "No media playing");
+  if (full_art) {
+    if (media_active && art_ready) lv_obj_remove_flag(full_art, LV_OBJ_FLAG_HIDDEN);
+    else                            lv_obj_add_flag(full_art, LV_OBJ_FLAG_HIDDEN);
   }
 }
 
@@ -659,7 +677,7 @@ void ui_art_chunk(uint8_t idx, uint8_t total, const uint8_t* data, size_t len) {
   uint32_t want = (total >= 32) ? 0xFFFFFFFFu : (((uint32_t)1 << total) - 1);
   if (art_mask == want) {
     art_ready = true;
-    if (full_art) {
+    if (full_art && media_active) {
       lv_obj_remove_flag(full_art, LV_OBJ_FLAG_HIDDEN);
       lv_obj_invalidate(full_art);
     }
