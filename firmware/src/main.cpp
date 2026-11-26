@@ -58,8 +58,10 @@ void setup() {
   tft.init();
   tft.setRotation(1);              /* landscape 320x240 */
   tft.fillScreen(TFT_BLACK);
-#ifdef CYD_INVERT_COLORS
-  tft.invertDisplay(true);         /* many CYD panels are inverted */
+#if CYD_INVERT_COLORS
+  tft.invertDisplay(true);         /* only boards whose panel really inverts */
+#else
+  tft.invertDisplay(false);        /* this unit's panel powers up inverted */
 #endif
   backlightInit();
 
