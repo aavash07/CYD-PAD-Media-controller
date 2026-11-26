@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
 CYD Pad - Windows agent
 =======================
@@ -468,7 +468,7 @@ class Agent:
         self.sent_art_identity = ""
         self.art_task = None
         self.art_retry_after = 0.0
-        self.app_processes: list[tuple[subprocess.Popen, str]] = []
+        self.app_processes: list[tuple[subprocess.Popen | None, str, str | None]] = []
         self.smtc_worker_lock = threading.Lock()
         self.smtc_poll_warned = False
 
@@ -580,40 +580,23 @@ class Agent:
                 LOG.warning("could not open Task Manager: %s", e)
                 await self.send({"t": "toast", "text": "Task Manager unavailable"})
         elif cid == "app.kill_task":
-            self.app_processes = [(proc, name) for proc, name in self.app_processes
-                                  if proc.poll() is None]
-            if not self.app_processes:
-                await self.send({"t": "toast", "text": "No app task to stop"})
+            outcome, name = self._kill_last_app()
+            if outcome == "stopped":
+                await self.send({"t": "toast", "text": f"Stopped {name}"})
+            elif outcome == "failed":
+                await self.send({"t": "toast", "text": f"Could not stop {name}"})
             else:
-                proc, name = self.app_processes[-1]
-                try:
-                    result = subprocess.run(
-                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                        capture_output=True, text=True, timeout=5, check=False,
-                    )
-                    if result.returncode == 0:
-                        self.app_processes.remove((proc, name))
-                        LOG.info("stopped app task %s (pid %d)", name, proc.pid)
-                        await self.send({"t": "toast", "text": f"Stopped {name}"})
-                    else:
-                        LOG.warning("could not stop app task %s: %s", name,
-                                    (result.stderr or result.stdout).strip())
-                        await self.send({"t": "toast", "text": "Could not stop task"})
-                except (OSError, subprocess.TimeoutExpired) as e:
-                    LOG.warning("could not stop app task %s: %s", name, e)
-                    await self.send({"t": "toast", "text": "Could not stop task"})
+                await self.send({"t": "toast", "text": "No app task to stop"})
         elif cid.startswith("app."):
             key = cid.split(".", 1)[1]
             entry = self.cfg.get("apps", {}).get(key)
             cmd = entry.get("cmd") if isinstance(entry, dict) else entry
             if cmd:
                 name = (entry.get("name") if isinstance(entry, dict) else "") or Path(str(cmd)).stem
-                self.app_processes = [(proc, label) for proc, label in self.app_processes
-                                      if proc.poll() is None]
                 try:
+                    image = self._app_image(cmd)
                     proc = self._launch_app(cmd)
-                    if proc is not None:
-                        self.app_processes.append((proc, str(name)))
+                    self.app_processes.append((proc, str(name), image))
                     LOG.info("launched app %s", name)
                     await self.send({"t": "toast", "text": f"Opened {name}"})
                 except (OSError, ValueError, subprocess.SubprocessError) as e:
@@ -624,6 +607,71 @@ class Agent:
                 await self.send({"t": "toast", "text": f"App {key} not configured"})
         else:
             LOG.warning("unknown command %s", cid)
+
+    _KILL_PROTECTED = {
+        "system", "registry", "smss.exe", "csrss.exe", "wininit.exe",
+        "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
+    }
+
+    def _kill_last_app(self) -> tuple[str, str]:
+        """Stop the newest app launched from the pad.
+
+        The launcher often exits immediately (explorer and steam hand the work
+        to an already-running instance), so fall back to the executable name.
+        """
+        while self.app_processes:
+            proc, name, image = self.app_processes.pop()
+            if proc is not None and proc.poll() is None:
+                if self._taskkill(["/PID", str(proc.pid), "/T"]):
+                    LOG.info("stopped app task %s (pid %d)", name, proc.pid)
+                    return "stopped", name
+                self.app_processes.append((proc, name, image))
+                return "failed", name
+            if image and self._killable_image(image) \
+                    and self._taskkill(["/IM", image, "/T"]):
+                LOG.info("stopped app task %s (image %s)", name, image)
+                return "stopped", name
+        return "none", ""
+
+    @staticmethod
+    def _killable_image(image: str) -> bool:
+        low = image.lower()
+        if low in Agent._KILL_PROTECTED or low == Path(sys.executable).name.lower():
+            LOG.warning("refusing to kill protected image %s", image)
+            return False
+        return True
+
+    @staticmethod
+    def _taskkill(args: list[str]) -> bool:
+        try:
+            result = subprocess.run(["taskkill", *args, "/F"], capture_output=True,
+                                    text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            LOG.warning("taskkill %s failed: %s", " ".join(args), e)
+            return False
+        if result.returncode != 0:
+            LOG.warning("taskkill %s: %s", " ".join(args),
+                        (result.stderr or result.stdout).strip())
+        return result.returncode == 0
+
+    @staticmethod
+    def _app_image(command: str) -> str | None:
+        """Executable name the configured command starts, when it is obvious."""
+        cmd = str(command).strip()
+        if not cmd:
+            return None
+        direct = Path(cmd)
+        if direct.suffix.lower() == ".exe":
+            return direct.name
+        try:
+            parts = shlex.split(cmd, posix=False)
+        except ValueError:
+            return None
+        if parts:
+            candidate = Path(parts[0].strip('"'))
+            if candidate.suffix.lower() == ".exe":
+                return candidate.name
+        return None
 
     @staticmethod
     def _launch_app(command: str):
