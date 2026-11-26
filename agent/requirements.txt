@@ -15,3 +15,8 @@ zeroconf>=0.130.0
 # Optional - tray icon
 pystray>=0.19.5
 pillow>=10.0.0
+
+# Optional - Windows now-playing text through SMTC
+winrt-runtime>=3.0.0
+winrt-Windows.Media.Control>=3.0.0
+winrt-Windows.Media>=3.0.0

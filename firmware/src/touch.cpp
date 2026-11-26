@@ -27,8 +27,11 @@ static uint16_t xptRead(uint8_t cmd) {
     tpDelay();
   }
 
+  /* 16 clocks, not 12. The XPT2046 puts out a BUSY bit first, then the 12
+   * data bits, then zeros. Reading only 12 clocks yields busy+11 bits, i.e.
+   * every sample is shifted and halved. Shift the 3 trailing zeros off. */
   uint16_t v = 0;
-  for (uint8_t i = 0; i < 12; i++) {
+  for (uint8_t i = 0; i < 16; i++) {
     digitalWrite(TP_CLK, LOW);
     tpDelay();
     digitalWrite(TP_CLK, HIGH);
@@ -38,7 +41,7 @@ static uint16_t xptRead(uint8_t cmd) {
 
   digitalWrite(TP_CS, HIGH);
   tpDelay();
-  return v & 0x0FFF;
+  return (uint16_t)((v >> 3) & 0x0FFF);
 }
 
 void touch_begin() {
@@ -49,7 +52,10 @@ void touch_begin() {
   pinMode(TP_IRQ, INPUT);
 
   Preferences p;
-  p.begin("touch", true);
+  /* readwrite (false) rather than readonly: a readonly begin() logs
+   * "nvs_open failed: NOT_FOUND" on first boot, which looks like a fault
+   * but is just an absent namespace. Readwrite creates it silently. */
+  p.begin("touch", false);
   haveCal = p.getBool("ok", false);
   if (haveCal) {
     cal[0] = p.getFloat("c0", 0);
@@ -63,13 +69,20 @@ void touch_begin() {
 }
 
 bool touch_raw(uint16_t* rx, uint16_t* ry) {
-  /* Two samples, keep the second: the first one after a pen-down is noisy. */
+  /* Each channel needs a settle read: the ADC is still finishing the previous
+   * conversion when you switch, so the first sample after a channel change
+   * belongs to the old channel. Read twice, keep the second. */
   xptRead(0x90);
   uint16_t x = xptRead(0x90);
+  xptRead(0xD0);
   uint16_t y = xptRead(0xD0);
 
-  /* 12-bit panel; anything pinned at the rails means "no touch". */
-  bool down = (x > 120 && x < 3980 && y > 120 && y < 3980);
+  /* The XPT2046 drives IRQ low while the panel is pressed. That is far more
+   * reliable than guessing from the sample range, which can look plausible
+   * from floating noise when nothing is being touched. */
+  bool irqDown = (digitalRead(TP_IRQ) == LOW);
+  bool inRange = (x > 120 && x < 3980 && y > 120 && y < 3980);
+  bool down = irqDown || inRange;
 
   if (down) {
     lastRx = x;
@@ -78,6 +91,14 @@ bool touch_raw(uint16_t* rx, uint16_t* ry) {
   } else {
     lastDown = false;
   }
+
+#ifdef TOUCH_DEBUG
+  static uint32_t lastDbg = 0;
+  if (millis() - lastDbg > 400) {
+    lastDbg = millis();
+    Serial.printf("touch raw x=%u y=%u irq=%d down=%d\n", x, y, irqDown ? 1 : 0, down ? 1 : 0);
+  }
+#endif
 
   if (rx) *rx = x;
   if (ry) *ry = y;

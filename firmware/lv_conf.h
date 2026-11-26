@@ -11,9 +11,9 @@
 #define LV_CONF_H
 
 /* ---- memory / core ---- */
-/* Default is 64KB, which overflows DRAM once WiFi + WebSockets are linked.
- * 40KB is plenty for this UI (a few dozen widgets). */
-#define LV_MEM_SIZE          (40U * 1024U)
+/* 48KB supports the icon-card UI. If RAM or flash limits are exceeded,
+ * lower this after removing optional fonts or tabs. */
+#define LV_MEM_SIZE          (48U * 1024U)
 #define LV_USE_OS            LV_OS_NONE
 #define LV_COLOR_DEPTH       16
 #define LV_USE_LOG           0
@@ -32,6 +32,7 @@
 #define LV_USE_BAR           1
 #define LV_USE_SLIDER        1
 #define LV_USE_OBJ           1
+#define LV_USE_CANVAS        1
 
 /* ---- fonts ---- */
 #define LV_FONT_MONTSERRAT_12 1

@@ -88,6 +88,15 @@ static void onWsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t len) 
     ws.sendTXT(num, "{\"t\":\"hi\",\"dev\":\"cyd-pad\",\"fw\":\"0.1\"}");
     return;
   }
+  if (type == WStype_BIN) {
+    /* Album art is sent in chunks: [0xA7][idx][total][len_lo][len_hi][data] */
+    if (len >= 5 && payload[0] == 0xA7) {
+      uint16_t n = (uint16_t)payload[3] | ((uint16_t)payload[4] << 8);
+      if (len >= (size_t)5 + n)
+        ui_art_chunk(payload[1], payload[2], payload + 5, n);
+    }
+    return;
+  }
   if (type != WStype_TEXT) return;
 
   JsonDocument doc;
@@ -96,7 +105,15 @@ static void onWsEvent(uint8_t num, WStype_t type, uint8_t* payload, size_t len) 
   const char* t = doc["t"] | "";
   if (strcmp(t, "state") == 0) {
     ui_set_mic(doc["mic"] | false);
-    if (doc["now"].is<const char*>()) ui_set_now(doc["now"]);
+    if (doc["title"].is<const char*>()) ui_set_now(doc["title"]);
+    else if (doc["now"].is<const char*>()) ui_set_now(doc["now"]);
+    if (doc["artist"].is<const char*>()) ui_set_artist(doc["artist"]);
+    ui_set_progress(doc["position"] | 0.0f, doc["duration"] | 0.0f);
+    if (doc["apps"].is<JsonArray>()) {
+      JsonArray a = doc["apps"];
+      for (int i = 0; i < 4 && i < (int)a.size(); i++)
+        ui_set_app(i, a[i] | "");
+    }
   } else if (strcmp(t, "toast") == 0) {
     ui_toast(doc["text"] | "");
   }
@@ -167,9 +184,13 @@ static void startPortal() {
 
 void net_begin() {
   Preferences p;
-  p.begin("wifi", true);
-  String ssid = p.getString("ssid", "");
-  String pass = p.getString("pass", "");
+  /* readwrite so a first boot does not log a spurious
+   * "nvs_open failed: NOT_FOUND" for the missing namespace. */
+  p.begin("wifi", false);
+  /* getString() logs an error when the key is absent, which is the normal
+   * first-boot state, so check for the key first. */
+  String ssid = p.isKey("ssid") ? p.getString("ssid", "") : String();
+  String pass = p.isKey("pass") ? p.getString("pass", "") : String();
   p.end();
 
   if (ssid.length() && connectSta(ssid, pass)) {
