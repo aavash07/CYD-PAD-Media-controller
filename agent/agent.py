@@ -30,6 +30,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import webbrowser
 from pathlib import Path
 
@@ -86,6 +87,14 @@ def load_cfg() -> dict:
 
 if sys.platform == "win32":
     _user32 = ctypes.windll.user32
+    # Pointer-sized handles and wide strings: the ctypes defaults truncate HWNDs.
+    _user32.GetForegroundWindow.restype = ctypes.c_void_p
+    _user32.GetWindowThreadProcessId.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    _user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    _user32.PostMessageW.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_size_t]
 else:  # allows importing the file for a syntax check on other OSes
     _user32 = None
 
@@ -129,6 +138,44 @@ def send_combo(keys: list[str]) -> None:
     for c in reversed(codes):
         if _user32:
             _user32.keybd_event(c, 0, KEYEVENTF_KEYUP, 0)
+
+
+# --------------------------------------------------------------- foreground
+
+WM_CLOSE = 0x0010
+# Focus the desktop, taskbar, or a console and there is no app window to close.
+_SKIP_WINDOW_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "ConsoleWindowClass"}
+
+
+def foreground_app() -> tuple[int, int, str, str]:
+    """(hwnd, pid, title, class) of the window in focus, zeros when there is none."""
+    if not _user32:
+        return 0, 0, "", ""
+    hwnd = _user32.GetForegroundWindow()
+    if not hwnd:
+        return 0, 0, "", ""
+    pid = ctypes.c_ulong()
+    _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    title = ctypes.create_unicode_buffer(256)
+    _user32.GetWindowTextW(hwnd, title, len(title))
+    cls = ctypes.create_unicode_buffer(128)
+    _user32.GetClassNameW(hwnd, cls, len(cls))
+    return int(hwnd), int(pid.value), title.value, cls.value
+
+
+def pid_alive(pid: int) -> bool:
+    """True while the process exists; False once it exits or is unreachable."""
+    if not pid:
+        return False
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    handle = kernel32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+    if not handle:
+        return False
+    try:
+        return kernel32.WaitForSingleObject(ctypes.c_void_p(handle), 0) == 0x102
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
 
 
 # --------------------------------------------------------------------- audio
@@ -580,11 +627,15 @@ class Agent:
                 LOG.warning("could not open Task Manager: %s", e)
                 await self.send({"t": "toast", "text": "Task Manager unavailable"})
         elif cid == "app.kill_task":
-            outcome, name = self._kill_last_app()
-            if outcome == "stopped":
-                await self.send({"t": "toast", "text": f"Stopped {name}"})
+            outcome, name = self._close_foreground_app()
+            if outcome == "none":
+                outcome, name = self._kill_last_app()
+            if outcome == "closed":
+                await self.send({"t": "toast", "text": f"Closed {name}"})
+            elif outcome == "stopped":
+                await self.send({"t": "toast", "text": f"Ended {name}"})
             elif outcome == "failed":
-                await self.send({"t": "toast", "text": f"Could not stop {name}"})
+                await self.send({"t": "toast", "text": f"Could not close {name}"})
             else:
                 await self.send({"t": "toast", "text": "No app task to stop"})
         elif cid.startswith("app."):
@@ -612,6 +663,27 @@ class Agent:
         "system", "registry", "smss.exe", "csrss.exe", "wininit.exe",
         "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe", "dwm.exe",
     }
+
+    def _close_foreground_app(self) -> tuple[str, str]:
+        """Close the window in focus, force-ending it only if it does not exit."""
+        hwnd, pid, title, cls = foreground_app()
+        if not hwnd or not pid or pid == os.getpid():
+            return "none", ""
+        if cls in _SKIP_WINDOW_CLASSES:
+            return "none", ""
+        label = (title or "window").strip()
+        if len(label) > 28:
+            label = label[:27] + "..."
+        if _user32:
+            _user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if not pid_alive(pid):
+                return "closed", label
+            time.sleep(0.1)
+        if self._taskkill(["/PID", str(pid), "/T"]):
+            return "stopped", label
+        return "failed", label
 
     def _kill_last_app(self) -> tuple[str, str]:
         """Stop the newest app launched from the pad.

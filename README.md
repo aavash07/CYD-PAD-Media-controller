@@ -113,7 +113,7 @@ name and a list of actions:
 **http://127.0.0.1:8777** (or right-click the tray icon → *App buttons…*). Fill in a name and an
 `.exe` path or command per slot, then hit **Save apps**. Empty slots stay disabled. The APPS tab
 also has **Task Mgr** and **Kill Task** controls: Task Mgr opens Windows Task Manager, and Kill
-Task stops the most recently launched app from the pad (including its child processes). The agent
+Task closes the window in focus (WM_CLOSE, force-ended after two seconds if it stays open), falling back to the last app launched from the pad. It closes whatever window is focused on the PC, so click the app you want closed first, or just after launching it from the pad. The agent
 writes `config.json` and pushes app names to the device, so no reflash or restart is needed.
 
 ## Command reference
